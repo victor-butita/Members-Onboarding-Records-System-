@@ -1,42 +1,78 @@
 <script setup>
-import { ref, onMounted } from 'vue'
+import { ref, computed, onMounted } from 'vue'
 import api from '@/services/api'
+import { useAuthStore } from '@/stores/auth'
 import {
   FileText, Printer, Download, Filter, RefreshCw, Building2,
   CheckCircle2, Clock, Users, ShieldCheck, AlertCircle
 } from 'lucide-vue-next'
 
+const auth = useAuthStore()
 const selectedReport = ref('executive_summary')
 const selectedCategory = ref('ALL')
 const reportData = ref(null)
 const isLoading = ref(true)
+const reportError = ref('')
 
-const reportList = [
-  { id: 'executive_summary', title: '1. Executive Summary Report' },
-  { id: 'register_of_members', title: '2. Register of Members by Category' },
-  { id: 'online_submissions', title: '3. Online Submissions Audit' },
-  { id: 'physical_onboarding', title: '4. Physical Onboarding & Desk Verification' },
-  { id: 'outstanding_clearance', title: '5. Outstanding Clearance by Unit' },
-  { id: 'document_status', title: '6. Document Verification Status' },
-  { id: 'audit_log', title: '7. Comprehensive System Audit Log' }
-]
+const reportList = computed(() => {
+  const unitLists = [
+    { id: 'unit_clerks', title: 'Clerks (L&P) cleared list', unit: 'CLERK_LP' },
+    { id: 'unit_media', title: 'Media Relations cleared list', unit: 'MEDIA_RELATIONS' },
+    { id: 'unit_ict', title: 'ICT biometrics list', unit: 'ICT' },
+    { id: 'unit_security', title: 'Security badge list', unit: 'SECURITY' },
+    { id: 'unit_hr', title: 'HR & Finance bank list', unit: 'HR_FINANCE' },
+  ]
+  const oversight = ['SYSTEM_ADMIN', 'CLERK_OFFICE', 'AUDITOR'].includes(auth.unit)
+  const mine = unitLists.filter((item) => oversight || item.unit === auth.unit)
+  const house = [
+    { id: 'executive_summary', title: 'Executive summary' },
+    { id: 'register_of_members', title: 'Register of members' },
+    { id: 'online_submissions', title: 'Online submissions' },
+    { id: 'physical_onboarding', title: 'Physical onboarding' },
+    { id: 'outstanding_clearance', title: 'Outstanding clearance' },
+    { id: 'document_status', title: 'Document status' },
+    { id: 'audit_log', title: 'Audit log' },
+  ]
+  const full = ['SYSTEM_ADMIN', 'CLERK_OFFICE', 'HR_FINANCE'].includes(auth.unit)
+    ? [{ id: 'full_biodata', title: 'Full biodata of onboarded members' }]
+    : []
+  return [...mine, ...full, ...house]
+})
 
 const fetchReport = async () => {
   isLoading.value = true
+  reportError.value = ''
   try {
     let url = `/reports/${selectedReport.value}?category=${selectedCategory.value}`
     const res = await api.get(url)
     reportData.value = res.data
   } catch (err) {
-    console.error('Failed to load report', err)
+    reportData.value = null
+    reportError.value = err.response?.data?.detail || 'This report is not available for your department.'
   } finally {
     isLoading.value = false
   }
 }
 
 onMounted(() => {
+  selectedReport.value = reportList.value[0]?.id || 'executive_summary'
   fetchReport()
 })
+
+const downloadCurrentCsv = () => {
+  const columns = reportData.value?.columns
+  const records = reportData.value?.records
+  if (!columns || !records) return
+  const header = columns.map((col) => col.label).join(',')
+  const lines = records.map((row) => columns.map((col) => `"${String(row[col.key] ?? '').replaceAll('"', '""')}"`).join(','))
+  const blob = new Blob([[header, ...lines].join('\n')], { type: 'text/csv;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = `${selectedReport.value}.csv`
+  link.click()
+  URL.revokeObjectURL(url)
+}
 
 const selectReport = (id) => {
   selectedReport.value = id
@@ -47,8 +83,14 @@ const printReport = () => {
   window.print()
 }
 
-const exportCsv = () => {
-  window.location.href = `/api/v1/reports/export/csv?category=${selectedCategory.value}`
+const exportCsv = async () => {
+  const res = await api.get(`/reports/export/csv?category=${selectedCategory.value}`, { responseType: 'blob' })
+  const url = URL.createObjectURL(res.data)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = 'mors_members_export.csv'
+  link.click()
+  URL.revokeObjectURL(url)
 }
 </script>
 
@@ -63,11 +105,20 @@ const exportCsv = () => {
       </div>
       <div class="flex flex-wrap items-center gap-2">
         <button 
+          v-if="!reportData?.columns"
           @click="exportCsv" 
           class="px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-black text-white text-xs font-bold flex items-center space-x-1.5 shadow-sm"
         >
           <Download class="w-4 h-4 text-parliament-gold" />
           <span>Export Master CSV</span>
+        </button>
+        <button 
+          v-if="reportData?.columns"
+          @click="downloadCurrentCsv" 
+          class="px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-black text-white text-xs font-bold flex items-center space-x-1.5 shadow-sm"
+        >
+          <Download class="w-4 h-4 text-parliament-gold" />
+          <span>Download this list</span>
         </button>
         <button 
           @click="printReport" 
@@ -111,8 +162,51 @@ const exportCsv = () => {
         </p>
       </div>
 
+      <div v-if="reportError" class="rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-700">{{ reportError }}</div>
+
+      <div v-else-if="reportData?.columns" class="space-y-4 text-xs">
+        <div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
+          <div class="rounded-xl border bg-slate-50 p-3">
+            <span class="block text-slate-500">Active members</span>
+            <span class="text-xl font-black text-slate-900">{{ reportData.total }}</span>
+          </div>
+          <div class="rounded-xl border border-emerald-200 bg-emerald-50 p-3">
+            <span class="block text-emerald-700">Cleared</span>
+            <span class="text-xl font-black text-emerald-900">{{ reportData.cleared }}</span>
+          </div>
+          <div class="rounded-xl border border-amber-200 bg-amber-50 p-3">
+            <span class="block text-amber-800">Yet to clear</span>
+            <span class="text-xl font-black text-amber-950">{{ reportData.pending }}</span>
+          </div>
+        </div>
+        <p v-if="reportData.note" class="text-slate-600">{{ reportData.note }}</p>
+        <div class="overflow-x-auto">
+          <table class="stack-table w-full divide-y divide-slate-200 border text-left">
+            <thead class="bg-slate-50 font-bold text-slate-700">
+              <tr>
+                <th v-for="col in reportData.columns" :key="col.key" class="px-3 py-2">{{ col.label }}</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-slate-100">
+              <tr v-for="(row, idx) in reportData.records" :key="idx">
+                <td
+                  v-for="(col, colIndex) in reportData.columns"
+                  :key="col.key"
+                  class="px-3 py-1.5"
+                  :class="colIndex === 0 ? 'stack-title font-bold text-slate-900' : ''"
+                  :data-label="colIndex === 0 ? null : col.label"
+                >
+                  {{ row[col.key] }}
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p v-if="!reportData.records?.length" class="text-slate-500">No members in this list yet.</p>
+      </div>
+
       <!-- 1. EXECUTIVE SUMMARY REPORT VIEW -->
-      <div v-if="selectedReport === 'executive_summary' && reportData" class="space-y-6 text-xs">
+      <div v-else-if="selectedReport === 'executive_summary' && reportData" class="space-y-6 text-xs">
         <div>
           <h4 class="font-bold text-slate-900 text-sm uppercase pb-1 border-b">1. Overall Onboarding Progression Funnel</h4>
           <div class="grid grid-cols-2 sm:grid-cols-4 gap-3 mt-3">

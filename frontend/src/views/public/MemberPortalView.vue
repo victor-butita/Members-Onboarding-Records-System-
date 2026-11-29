@@ -195,7 +195,7 @@ const restartForm = () => {
           <img
             src="/brand/national-assembly-logo.png"
             alt="The National Assembly of the Republic of Kenya"
-            class="h-14 w-14 rounded-full bg-white object-cover shadow-md"
+            class="h-16 w-auto object-contain"
           />
           <div>
             <div class="text-[11px] font-extrabold text-parliament-gold tracking-widest uppercase">Republic of Kenya</div>
@@ -265,7 +265,7 @@ const restartForm = () => {
           <img
             src="/brand/national-assembly-logo.png"
             alt=""
-            class="mx-auto mb-4 h-20 w-20 rounded-full bg-white object-cover shadow-sm"
+            class="mx-auto mb-4 h-24 w-auto object-contain"
           />
           <div class="text-[11px] font-semibold uppercase tracking-[0.18em] text-parliament-gold-dark">14th Parliament</div>
           <h2 class="mt-1 font-serif text-2xl text-slate-900 sm:text-3xl">Find your gazette name</h2>

@@ -5,12 +5,223 @@ from sqlalchemy.orm import Session
 from sqlalchemy import func
 from app.models.models import Member, AuditLog
 
+def _when(value) -> str:
+    if not value:
+        return "—"
+    return value.strftime("%Y-%m-%d %H:%M") if hasattr(value, "strftime") else str(value)
+
+def _yes(flag) -> str:
+    return "Yes" if flag else "No"
+
+def _seat(member: Member) -> str:
+    if member.constituency and member.county:
+        return f"{member.constituency}, {member.county}"
+    return member.constituency or member.county or "—"
+
+def _active(members: List[Member]) -> List[Member]:
+    return [member for member in members if (member.status or "ACTIVE") == "ACTIVE"]
+
+UNIT_REPORTS = {
+    "unit_clerks": {
+        "unit": "CLERK_LP",
+        "title": "Clerks (L&P) — members cleared at the registration desk",
+        "cleared": lambda member: bool(member.original_docs_verified and member.biodata_confirmed),
+        "columns": [
+            ("full_name", "Member"),
+            ("seat", "Seat"),
+            ("national_id", "National ID"),
+            ("phone", "Phone"),
+            ("email", "Email"),
+            ("pa_name", "Personal assistant"),
+            ("pa_phone", "PA phone"),
+            ("documents", "Physical documents"),
+            ("biodata", "Biodata confirmed"),
+            ("officer", "Cleared by"),
+            ("when", "When"),
+        ],
+    },
+    "unit_media": {
+        "unit": "MEDIA_RELATIONS",
+        "title": "Media Relations — official photograph clearance",
+        "cleared": lambda member: bool(member.photo_approved),
+        "columns": [
+            ("full_name", "Member"),
+            ("seat", "Seat"),
+            ("photo", "Photo approved"),
+            ("source", "Photo source"),
+            ("officer", "Approved by"),
+            ("when", "When"),
+        ],
+    },
+    "unit_ict": {
+        "unit": "ICT",
+        "title": "ICT — chamber biometrics clearance",
+        "cleared": lambda member: bool(member.biometrics_collected),
+        "columns": [
+            ("full_name", "Member"),
+            ("seat", "Seat"),
+            ("biometrics", "Biometrics collected"),
+            ("officer", "Captured by"),
+            ("when", "When"),
+        ],
+    },
+    "unit_security": {
+        "unit": "SECURITY",
+        "title": "Security — badge and vetting list",
+        "cleared": lambda member: bool(member.security_cleared),
+        "columns": [
+            ("full_name", "Member"),
+            ("seat", "Seat"),
+            ("phone", "Phone"),
+            ("badge_number", "Badge number"),
+            ("cleared", "Security cleared"),
+            ("officer", "Issued by"),
+            ("when", "When"),
+        ],
+    },
+    "unit_hr": {
+        "unit": "HR_FINANCE",
+        "title": "HR & Finance — payroll and bank list",
+        "cleared": lambda member: bool(member.hr_verified and member.finance_verified),
+        "columns": [
+            ("full_name", "Member"),
+            ("seat", "Seat"),
+            ("national_id", "National ID"),
+            ("kra_pin", "KRA PIN"),
+            ("phone", "Phone"),
+            ("bank_name", "Bank"),
+            ("bank_branch", "Branch"),
+            ("bank_account", "Account"),
+            ("nssf_number", "NSSF"),
+            ("sha_number", "SHA / SHIF"),
+            ("hr", "HR verified"),
+            ("finance", "Finance verified"),
+        ],
+    },
+}
+
+def _unit_row(member: Member, report_type: str) -> Dict[str, str]:
+    common = {
+        "full_name": member.full_name,
+        "seat": _seat(member),
+        "national_id": member.national_id or "—",
+        "phone": member.phone or "—",
+        "email": member.email or "—",
+    }
+    if report_type == "unit_clerks":
+        common.update({
+            "pa_name": member.pa_name or "—",
+            "pa_phone": member.pa_phone or "—",
+            "documents": _yes(member.original_docs_verified),
+            "biodata": _yes(member.biodata_confirmed),
+            "officer": member.desk_checked_in_by or member.biodata_confirmed_by or "—",
+            "when": _when(member.desk_checked_in_at or member.biodata_confirmed_at),
+        })
+    elif report_type == "unit_media":
+        common.update({
+            "photo": _yes(member.photo_approved),
+            "source": member.photo_source or "—",
+            "officer": member.photo_approved_by or "—",
+            "when": _when(member.photo_approved_at),
+        })
+    elif report_type == "unit_ict":
+        common.update({
+            "biometrics": _yes(member.biometrics_collected),
+            "officer": member.biometrics_collected_by or "—",
+            "when": _when(member.biometrics_collected_at),
+        })
+    elif report_type == "unit_security":
+        common.update({
+            "badge_number": member.badge_number or "—",
+            "cleared": _yes(member.security_cleared),
+            "officer": member.security_cleared_by or "—",
+            "when": _when(member.security_cleared_at),
+        })
+    elif report_type == "unit_hr":
+        common.update({
+            "kra_pin": member.kra_pin or "—",
+            "bank_name": member.bank_name or "—",
+            "bank_branch": member.bank_branch or "—",
+            "bank_account": member.bank_account or "—",
+            "nssf_number": member.nssf_number or "—",
+            "sha_number": member.sha_number or "—",
+            "hr": _yes(member.hr_verified),
+            "finance": _yes(member.finance_verified),
+        })
+    return common
+
+def _special_report(members: List[Member], report_type: str) -> Dict[str, Any]:
+    active = _active(members)
+    if report_type == "full_biodata":
+        onboarded = [member for member in active if member.stage in ("DESK_CHECKED_IN", "FULLY_CLEARED")]
+        columns = [
+            ("full_name", "Member"), ("category", "Category"), ("seat", "Seat"), ("party", "Party"),
+            ("stage", "Stage"), ("gender", "Gender"), ("date_of_birth", "Date of birth"),
+            ("national_id", "National ID"), ("kra_pin", "KRA PIN"), ("phone", "Phone"),
+            ("email", "Personal email"), ("postal_address", "Postal address"),
+            ("pa_name", "Personal assistant"), ("pa_phone", "PA phone"), ("pa_email", "PA email"),
+            ("bank_name", "Bank"), ("bank_branch", "Branch"), ("bank_account", "Account"),
+            ("nssf_number", "NSSF"), ("sha_number", "SHA / SHIF"),
+        ]
+        rows = []
+        for member in onboarded:
+            rows.append({
+                "full_name": member.full_name,
+                "category": member.category,
+                "seat": _seat(member),
+                "party": member.party,
+                "stage": "ONBOARDED" if member.stage == "DESK_CHECKED_IN" else member.stage.replace("_", " "),
+                "gender": member.gender or "—",
+                "date_of_birth": member.date_of_birth or "—",
+                "national_id": member.national_id or "—",
+                "kra_pin": member.kra_pin or "—",
+                "phone": member.phone or "—",
+                "email": member.email or "—",
+                "postal_address": member.postal_address or "—",
+                "pa_name": member.pa_name or "—",
+                "pa_phone": member.pa_phone or "—",
+                "pa_email": member.pa_email or "—",
+                "bank_name": member.bank_name or "—",
+                "bank_branch": member.bank_branch or "—",
+                "bank_account": member.bank_account or "—",
+                "nssf_number": member.nssf_number or "—",
+                "sha_number": member.sha_number or "—",
+            })
+        return {
+            "title": "Full biodata register of onboarded members",
+            "kind": "full_biodata",
+            "total": len(active),
+            "cleared": len(onboarded),
+            "pending": len(active) - len(onboarded),
+            "note": "This roll lists members who have been onboarded at the registration desk. The Office of the Clerk and HR & Finance may print it.",
+            "columns": [{"key": key, "label": label} for key, label in columns],
+            "records": rows,
+        }
+
+    spec = UNIT_REPORTS[report_type]
+    cleared_members = [member for member in active if spec["cleared"](member)]
+    pending_members = [member for member in active if not spec["cleared"](member)]
+    ordered = cleared_members + pending_members
+    return {
+        "title": spec["title"],
+        "kind": "unit",
+        "unit": spec["unit"],
+        "total": len(active),
+        "cleared": len(cleared_members),
+        "pending": len(pending_members),
+        "note": f"{len(cleared_members)} cleared by this unit. {len(pending_members)} still to clear.",
+        "columns": [{"key": key, "label": label} for key, label in spec["columns"]],
+        "records": [_unit_row(member, report_type) for member in ordered],
+    }
+
 def get_report_data(db: Session, report_type: str, category_filter: str = None, unit_filter: str = None) -> Dict[str, Any]:
     query = db.query(Member)
     if category_filter and category_filter != "ALL":
         query = query.filter(Member.category == category_filter)
         
     members = query.order_by(Member.surname.asc()).all()
+    if report_type == "full_biodata" or report_type in UNIT_REPORTS:
+        return _special_report(members, report_type)
     total = len(members)
     
     if report_type == "executive_summary":

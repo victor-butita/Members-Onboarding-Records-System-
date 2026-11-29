@@ -25,14 +25,19 @@ const slides = [
     caption: 'Parliament Road'
   },
   {
-    src: '/brand/chamber.jpg',
+    src: '/brand/chamber-seats.jpg',
     title: 'The Chamber',
-    caption: 'National Assembly floor'
+    caption: 'Inside the National Assembly'
   },
   {
-    src: '/brand/parliament-banner.jpg',
-    title: 'Parliament and Uhuru Park',
-    caption: 'Nairobi'
+    src: '/brand/chamber.jpg',
+    title: 'National Assembly',
+    caption: 'The floor of the House'
+  },
+  {
+    src: '/brand/bunge-tower.jpg',
+    title: 'Bunge Tower',
+    caption: 'Parliament of Kenya, Nairobi'
   }
 ]
 
@@ -76,7 +81,7 @@ const handleLogin = async () => {
           <img
             src="/brand/national-assembly-logo.png"
             alt="The National Assembly of the Republic of Kenya"
-            class="h-16 w-16 rounded-full bg-white object-cover shadow-lg"
+            class="h-20 w-auto max-w-[8.5rem] object-contain drop-shadow"
           />
           <div>
             <div class="text-[11px] font-semibold uppercase tracking-[0.22em] text-parliament-gold">Republic of Kenya</div>
@@ -118,7 +123,7 @@ const handleLogin = async () => {
             <img
               src="/brand/national-assembly-logo.png"
               alt="The National Assembly of the Republic of Kenya"
-              class="h-11 w-11 rounded-full bg-white object-cover"
+              class="h-14 w-auto object-contain"
             />
             <div>
               <div class="text-[10px] font-semibold uppercase tracking-[0.18em] text-parliament-gold">Republic of Kenya</div>
@@ -138,7 +143,7 @@ const handleLogin = async () => {
           <img
             src="/brand/national-assembly-logo.png"
             alt="The National Assembly of the Republic of Kenya"
-            class="h-24 w-24 rounded-full bg-white object-cover shadow-md ring-4 ring-white"
+            class="h-28 w-auto object-contain"
           />
           <div class="mt-4 text-[11px] font-semibold uppercase tracking-[0.2em] text-parliament-gold-dark">Republic of Kenya</div>
           <h1 class="font-serif text-3xl text-slate-900">The National Assembly</h1>

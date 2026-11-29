@@ -1,11 +1,12 @@
 import re
 from fastapi import APIRouter, Depends, UploadFile, File, HTTPException, Request, Response
+from pydantic import BaseModel
 from sqlalchemy.orm import Session
 from app.core.database import get_db
-from app.models.models import Member, User
+from app.models.models import Member, User, ClearanceLog
 from app.schemas.schemas import GazettePreviewResponse, GazetteCommitRequest, MemberGazetteItem
 from app.services.gazette_service import parse_gazette_spreadsheet, parse_gazette_pdf, preview_gazette
-from app.api.deps import require_units, require_writer, log_audit
+from app.api.deps import require_units, require_writer, get_current_user, log_audit
 
 router = APIRouter(prefix="/gazette", tags=["Gazette Processing"])
 
@@ -186,6 +187,41 @@ def commit_gazette(
         **result,
         "total_active": total_active,
     }
+
+class GazetteWithdrawRequest(BaseModel):
+    confirmation: str
+
+def clear_member_register(db: Session) -> int:
+    removed = db.query(Member).count()
+    db.query(ClearanceLog).delete(synchronize_session=False)
+    db.query(Member).delete(synchronize_session=False)
+    return removed
+
+@router.post("/withdraw")
+def withdraw_gazette(
+    data: GazetteWithdrawRequest,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """System administrator pulls down the gazette and empties the member register."""
+    if current_user.unit != "SYSTEM_ADMIN":
+        raise HTTPException(status_code=403, detail="Only the system administrator can withdraw the gazette and clear the register.")
+    if (data.confirmation or "").strip().upper() != "WITHDRAW GAZETTE":
+        raise HTTPException(status_code=400, detail="Type WITHDRAW GAZETTE to confirm that the whole member list should be cleared.")
+
+    removed = clear_member_register(db)
+    db.commit()
+    log_audit(
+        db,
+        current_user,
+        "UPLOAD",
+        "GAZETTE",
+        "WITHDRAW",
+        f"Withdrew the gazette notice and cleared {removed} members from the register.",
+        request,
+    )
+    return {"message": "The gazette register has been cleared.", "removed": removed}
 
 @router.get("/template")
 def download_template():

@@ -1,6 +1,7 @@
 <script setup>
 import { ref } from 'vue'
 import api from '@/services/api'
+import { useAuthStore } from '@/stores/auth'
 import {
   FileSpreadsheet, Upload, CheckCircle2, AlertTriangle, FileText,
   Download, ArrowRight, RefreshCw, ShieldCheck
@@ -16,6 +17,9 @@ const commitSuccess = ref('')
 const replaceExistingSeats = ref(true)
 const supersedeMissing = ref(false)
 const confirmPartialOverwrite = ref(false)
+const auth = useAuthStore()
+const withdrawPhrase = ref('')
+const isWithdrawing = ref(false)
 
 const handleFileSelect = (e) => {
   selectedFile.value = e.target.files[0] || null
@@ -97,6 +101,22 @@ const commitGazette = async () => {
 const downloadTemplate = () => {
   window.location.href = '/api/v1/gazette/template'
 }
+
+const withdrawGazette = async () => {
+  error.value = ''
+  commitSuccess.value = ''
+  isWithdrawing.value = true
+  try {
+    const res = await api.post('/gazette/withdraw', { confirmation: withdrawPhrase.value })
+    commitSuccess.value = `${res.data.message} ${res.data.removed} members were removed.`
+    previewData.value = null
+    withdrawPhrase.value = ''
+  } catch (err) {
+    error.value = err.response?.data?.detail || 'The gazette could not be withdrawn.'
+  } finally {
+    isWithdrawing.value = false
+  }
+}
 </script>
 
 <template>
@@ -120,7 +140,7 @@ const downloadTemplate = () => {
     <div class="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm space-y-4">
       <h3 class="text-sm font-bold text-slate-900">Upload Gazette Notice Document</h3>
       <p class="text-xs text-slate-600">
-        Upload the official IEBC Gazette Notice in <strong>PDF</strong>, <strong>Excel (.xlsx)</strong>, or <strong>CSV</strong> format. The system's intelligent extraction parser filters out preambles, statutory legal notices, and returning officer boilerplate to extract <strong>only the official list of elected members</strong> (290 Constituency MPs, 47 County Woman Reps, and 12 Nominated Members).
+        Upload the official IEBC Gazette Notice in <strong>PDF</strong>, <strong>Excel (.xlsx)</strong>, or <strong>CSV</strong> format. The reader keeps the member table and skips the legal preamble. A scanned picture-only PDF cannot be read; use the text PDF from the Government Printer, or the Excel list.
       </p>
 
       <div class="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2">
@@ -293,6 +313,17 @@ const downloadTemplate = () => {
         </button>
       </div>
 
+    </div>
+
+    <div v-if="auth.unit === 'SYSTEM_ADMIN'" class="rounded-2xl border border-red-200 bg-red-50 p-5 text-xs">
+      <h3 class="text-sm font-bold text-red-900">Withdraw the gazette</h3>
+      <p class="mt-1 text-red-800">This removes every member from the register. Staff accounts stay. Type WITHDRAW GAZETTE to confirm.</p>
+      <div class="mt-3 flex flex-col gap-2 sm:flex-row">
+        <input v-model="withdrawPhrase" type="text" placeholder="WITHDRAW GAZETTE" class="w-full rounded-xl border border-red-200 px-3 py-2" />
+        <button type="button" :disabled="isWithdrawing" @click="withdrawGazette" class="rounded-xl bg-red-700 px-4 py-2 font-bold text-white disabled:opacity-50">
+          {{ isWithdrawing ? 'Clearing...' : 'Clear the member list' }}
+        </button>
+      </div>
     </div>
 
   </div>

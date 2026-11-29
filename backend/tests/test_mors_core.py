@@ -290,3 +290,58 @@ def test_desk_verification_marks_member_onboarded():
         cleanup.query(Member).filter(Member.id == member_id).delete()
         cleanup.commit()
         cleanup.close()
+
+def test_unit_report_is_limited_to_the_department():
+    media = _login("media.lead")
+    denied = client.get("/api/v1/reports/unit_security", headers={"Authorization": f"Bearer {media}"})
+    assert denied.status_code == 403
+    own = client.get("/api/v1/reports/unit_media", headers={"Authorization": f"Bearer {media}"})
+    assert own.status_code == 200
+    body = own.json()
+    assert body["cleared"] + body["pending"] == body["total"]
+    keys = [column["key"] for column in body["columns"]]
+    assert "photo" in keys
+    assert "bank_account" not in keys
+
+def test_full_biodata_is_for_the_clerk_office_and_hr():
+    security = _login("security.lead")
+    denied = client.get("/api/v1/reports/full_biodata", headers={"Authorization": f"Bearer {security}"})
+    assert denied.status_code == 403
+    hr = _login("hr.finance")
+    allowed = client.get("/api/v1/reports/full_biodata", headers={"Authorization": f"Bearer {hr}"})
+    assert allowed.status_code == 200
+    assert allowed.json()["kind"] == "full_biodata"
+
+def test_only_the_administrator_can_withdraw_the_gazette():
+    ict = _login("ict.lead")
+    denied = client.post(
+        "/api/v1/gazette/withdraw",
+        json={"confirmation": "WITHDRAW GAZETTE"},
+        headers={"Authorization": f"Bearer {ict}"},
+    )
+    assert denied.status_code == 403
+    admin = _login("admin")
+    unconfirmed = client.post(
+        "/api/v1/gazette/withdraw",
+        json={"confirmation": "no"},
+        headers={"Authorization": f"Bearer {admin}"},
+    )
+    assert unconfirmed.status_code == 400
+
+def test_clearing_the_register_rolls_back_with_the_session():
+    from app.core.database import SessionLocal
+    from app.models.models import Member
+    from app.api.routes.gazette import clear_member_register
+
+    db = SessionLocal()
+    try:
+        before = db.query(Member).count()
+        assert before > 0
+        removed = clear_member_register(db)
+        assert removed == before
+        assert db.query(Member).count() == 0
+        db.rollback()
+        assert db.query(Member).count() == before
+    finally:
+        db.rollback()
+        db.close()

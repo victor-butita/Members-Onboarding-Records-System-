@@ -73,7 +73,7 @@ const handlePasswordChange = async () => {
           <img
             src="/brand/national-assembly-logo.png"
             alt="The National Assembly"
-            class="h-10 w-10 shrink-0 rounded-full bg-white object-cover"
+            class="h-12 w-auto max-w-[4.5rem] shrink-0 object-contain"
           />
           <div class="min-w-0">
             <div class="flex items-center gap-2">

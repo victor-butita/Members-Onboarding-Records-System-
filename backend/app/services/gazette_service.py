@@ -155,6 +155,18 @@ def is_ignorable_gazette_line(line: str) -> bool:
         return True
     return False
 
+def _extract_page_text(page) -> str:
+    """Prefer layout extraction so gazette table columns stay separated."""
+    plain = page.extract_text() or ""
+    laid_out = ""
+    try:
+        laid_out = page.extract_text(extraction_mode="layout") or ""
+    except Exception:
+        laid_out = ""
+    if len(laid_out.strip()) >= len(plain.strip()):
+        return laid_out
+    return plain
+
 def parse_gazette_pdf(file_bytes: bytes) -> Tuple[List[MemberGazetteItem], List[str]]:
     items: List[MemberGazetteItem] = []
     warnings: List[str] = []
@@ -163,9 +175,12 @@ def parse_gazette_pdf(file_bytes: bytes) -> Tuple[List[MemberGazetteItem], List[
     try:
         reader = PdfReader(io.BytesIO(file_bytes))
         current_cat = "MP"
+        pages_with_text = 0
         
         for page_idx, page in enumerate(reader.pages):
-            text = page.extract_text() or ""
+            text = _extract_page_text(page)
+            if text.strip():
+                pages_with_text += 1
             lines = text.split("\n")
             
             for line in lines:
@@ -283,6 +298,14 @@ def parse_gazette_pdf(file_bytes: bytes) -> Tuple[List[MemberGazetteItem], List[
                                 party=party or "Independent"
                             ))
                             
+        if reader.pages and pages_with_text == 0:
+            warnings.append(
+                "This PDF has no selectable text. It looks like a scanned picture, so member rows cannot be read. Upload the Government Printer text PDF, or the Excel/CSV list."
+            )
+        elif not items and pages_with_text:
+            warnings.append(
+                "The PDF text was read, but no member rows were recognised. Headings and legal paragraphs are skipped. If this is a text notice, check that surname and other names sit in separate columns, or upload the Excel list."
+            )
     except Exception as e:
         warnings.append(f"PDF parsing error: {str(e)}. Please ensure file is a legible text PDF.")
         
