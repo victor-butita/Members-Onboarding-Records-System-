@@ -30,6 +30,9 @@ def test_portal_search():
     if len(data) > 0:
         assert "full_name" in data[0]
         assert "category" in data[0]
+        assert "national_id" not in data[0]
+        assert "phone" not in data[0]
+        assert "email" not in data[0]
 
 def test_portal_prefill():
     res = client.get("/api/v1/portal/member/1")
@@ -38,6 +41,10 @@ def test_portal_prefill():
     assert data["id"] == 1
     assert "full_name" in data
     assert "party" in data
+    assert "national_id" not in data
+    assert "phone" not in data
+    assert "kra_pin" not in data
+    assert "email" not in data
 
 def test_dashboard_summary():
     # Login as clerk office to view dashboard
@@ -345,3 +352,187 @@ def test_clearing_the_register_rolls_back_with_the_session():
     finally:
         db.rollback()
         db.close()
+
+def _cleanup_member(member_id):
+    from app.models.models import ClearanceLog, IdentityAttempt, EmailOutbox
+    cleanup = SessionLocal()
+    cleanup.query(ClearanceLog).filter(ClearanceLog.member_id == member_id).delete()
+    cleanup.query(IdentityAttempt).filter(IdentityAttempt.member_id == member_id).delete()
+    member = cleanup.query(Member).filter(Member.id == member_id).first()
+    if member and member.submission_reference:
+        cleanup.query(EmailOutbox).filter(EmailOutbox.reference_no == member.submission_reference).delete()
+    cleanup.query(Member).filter(Member.id == member_id).delete()
+    cleanup.commit()
+    cleanup.close()
+
+def _gazetted_member(full_name, gazetted_id=None, **extra):
+    surname, other = full_name.split(" ", 1)
+    member = Member(
+        surname=surname,
+        other_names=other,
+        full_name=full_name,
+        category="MP",
+        constituency=f"ZZ {surname} Seat",
+        county="Nairobi",
+        party="Independent",
+        status="ACTIVE",
+        stage="GAZETTED",
+        gazetted_national_id=gazetted_id,
+        phone="0712000000",
+        email="hidden@example.com",
+        kra_pin="A000000000Z",
+        national_id="77776666" if gazetted_id is None else None,
+        **extra,
+    )
+    db = SessionLocal()
+    db.add(member)
+    db.commit()
+    member_id = member.id
+    db.close()
+    return member_id
+
+def test_pdf_extracts_a_national_id_column():
+    from app.services.gazette_service import parse_gazette_pdf
+    pdf = _pdf_with_lines([
+        "MEMBERS OF THE NATIONAL ASSEMBLY",
+        "OCHIENG  John Otieno  32345678  Nairobi  Embakasi East  Orange Democratic Movement",
+    ])
+    items, _warnings = parse_gazette_pdf(pdf)
+    matched = [item for item in items if item.surname == "OCHIENG"]
+    assert matched
+    assert matched[0].national_id == "32345678"
+    assert matched[0].constituency == "Embakasi East"
+
+def test_spreadsheet_flags_a_duplicate_national_id_before_import():
+    token = _login("ict.lead")
+    csv_body = "\n".join([
+        "Surname,Other Names,Constituency,County,Party,Category,National ID",
+        "Zzdup,One,ZZ Dup Seat A,Nairobi,Independent,MP,45678901",
+        "Zzdup,Two,ZZ Dup Seat B,Nairobi,Independent,MP,45678901",
+    ])
+    res = client.post(
+        "/api/v1/gazette/preview",
+        files={"file": ("notice.csv", csv_body, "text/csv")},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert res.status_code == 200
+    notes = [row.get("review_notes") for row in res.json()["records"]]
+    assert notes.count("Duplicate National ID in this notice.") == 2
+
+def test_public_profile_hides_identity_until_the_gazetted_id_matches():
+    member_id = _gazetted_member("Zzverify Portal", "45670011")
+    try:
+        exposed = client.get(f"/api/v1/portal/member/{member_id}")
+        assert exposed.status_code == 200
+        assert "national_id" not in exposed.json()
+        assert "phone" not in exposed.json()
+        assert "email" not in exposed.json()
+
+        wrong = client.post("/api/v1/portal/verify", json={"member_id": member_id, "national_id": "11111111"})
+        assert wrong.status_code == 403
+        assert "45670011" not in wrong.text
+
+        blocked = client.post("/api/v1/portal/submit", data={
+            "member_id": member_id,
+            "gender": "MALE",
+            "date_of_birth": "1980-01-01",
+            "national_id": "45670011",
+            "phone": "0711111111",
+            "email": "zzverify@example.com",
+            "kra_pin": "A111111111K",
+            "postal_address": "P.O. Box 1",
+        })
+        assert blocked.status_code == 403
+
+        verified = client.post("/api/v1/portal/verify", json={"member_id": member_id, "national_id": "45670011"})
+        assert verified.status_code == 200
+        token = verified.json()["verification_token"]
+        opened = client.get(f"/api/v1/portal/member/{member_id}", params={"verification_token": token})
+        assert opened.status_code == 200
+        assert "kra_pin" not in opened.json()
+
+        saved = client.post("/api/v1/portal/submit", data={
+            "member_id": member_id,
+            "gender": "MALE",
+            "date_of_birth": "1980-01-01",
+            "national_id": "45670011",
+            "phone": "0711111111",
+            "email": "zzverify@example.com",
+            "kra_pin": "A111111111K",
+            "postal_address": "P.O. Box 1",
+            "verification_token": token,
+            "pa_name": "Jane Aide",
+            "pa_phone": "0722000000",
+        })
+        assert saved.status_code == 200
+        again = client.post("/api/v1/portal/submit", data={
+            "member_id": member_id,
+            "gender": "MALE",
+            "date_of_birth": "1980-01-01",
+            "national_id": "45670011",
+            "phone": "0711111111",
+            "email": "zzverify@example.com",
+            "kra_pin": "A111111111K",
+            "postal_address": "P.O. Box 1",
+            "verification_token": token,
+        })
+        assert again.status_code == 400
+    finally:
+        _cleanup_member(member_id)
+
+def test_repeated_wrong_ids_are_rate_limited():
+    member_id = _gazetted_member("Zzlimit Portal", "45670022")
+    try:
+        for _ in range(8):
+            res = client.post("/api/v1/portal/verify", json={"member_id": member_id, "national_id": "22222222"})
+            assert res.status_code == 403
+        blocked = client.post("/api/v1/portal/verify", json={"member_id": member_id, "national_id": "45670022"})
+        assert blocked.status_code == 429
+    finally:
+        _cleanup_member(member_id)
+
+def test_assisted_onboarding_is_limited_to_the_registration_desk():
+    member_id = _gazetted_member("Zzassist Desk")
+    try:
+        media = _login("media.lead")
+        denied = client.post("/api/v1/desk/assisted-onboard", json={
+            "member_id": member_id,
+            "national_id": "45670033",
+            "gender": "FEMALE",
+            "date_of_birth": "1982-02-02",
+            "phone": "0733000000",
+            "email": "zzassist@example.com",
+            "kra_pin": "A222222222K",
+            "postal_address": "P.O. Box 2",
+            "verification_method": "PHYSICAL_NATIONAL_ID",
+        }, headers={"Authorization": f"Bearer {media}"})
+        assert denied.status_code == 403
+
+        clerk = _login("clerk.lp")
+        saved = client.post("/api/v1/desk/assisted-onboard", json={
+            "member_id": member_id,
+            "national_id": "45670033",
+            "gender": "FEMALE",
+            "date_of_birth": "1982-02-02",
+            "phone": "0733000000",
+            "email": "zzassist@example.com",
+            "kra_pin": "A222222222K",
+            "postal_address": "P.O. Box 2",
+            "verification_method": "PHYSICAL_NATIONAL_ID",
+        }, headers={"Authorization": f"Bearer {clerk}"})
+        assert saved.status_code == 200
+        assert saved.json()["onboarding_channel"] == "ASSISTED"
+        db = SessionLocal()
+        member = db.query(Member).filter(Member.id == member_id).one()
+        assert member.gazetted_national_id == "45670033"
+        assert member.assisted_by_name
+        assert member.stage == "SUBMITTED_ONLINE"
+        db.close()
+
+        duplicate = client.post("/api/v1/portal/verify", json={
+            "member_id": member_id,
+            "national_id": "45670033",
+        })
+        assert duplicate.status_code == 400
+    finally:
+        _cleanup_member(member_id)

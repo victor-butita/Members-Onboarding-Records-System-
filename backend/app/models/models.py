@@ -50,6 +50,12 @@ class Member(Base):
     gender = Column(String(20), nullable=True)  # MALE, FEMALE
     date_of_birth = Column(String(30), nullable=True)
     national_id = Column(String(30), nullable=True, index=True, unique=True)
+    gazetted_national_id = Column(String(30), nullable=True, unique=True)
+    identity_verified_at = Column(DateTime, nullable=True)
+    identity_verified_by = Column(String(100), nullable=True)
+    identity_verification_method = Column(String(40), nullable=True)
+    onboarding_channel = Column(String(30), nullable=True)
+    assisted_by_name = Column(String(100), nullable=True)
     phone = Column(String(30), nullable=True)
     email = Column(String(120), nullable=True)
     kra_pin = Column(String(30), nullable=True)
@@ -181,6 +187,17 @@ class AuditLog(Base):
     details = Column(Text, nullable=False)
     ip_address = Column(String(50), nullable=True)
     timestamp = Column(DateTime, default=utcnow, index=True)
+
+class IdentityAttempt(Base):
+    __tablename__ = "identity_attempts"
+
+    id = Column(Integer, primary_key=True, index=True)
+    member_id = Column(Integer, nullable=True, index=True)
+    ip_address = Column(String(50), nullable=True, index=True)
+    purpose = Column(String(20), nullable=False, index=True)  # SEARCH, VERIFY
+    success = Column(Boolean, default=False)
+    epoch = Column(Integer, nullable=False, index=True)
+
 
 class EmailOutbox(Base):
     __tablename__ = "email_outbox"

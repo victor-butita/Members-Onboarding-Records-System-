@@ -3,6 +3,7 @@ import csv
 from typing import List, Dict, Any, Tuple
 import openpyxl
 from pypdf import PdfReader
+from app.core.identity import normalize_national_id
 from app.schemas.schemas import MemberGazetteItem, GazettePreviewResponse
 
 def normalize_text(text: Any) -> str:
@@ -142,6 +143,18 @@ def looks_like_person_token(value: str) -> bool:
     }
     return cleaned.upper() not in blocked
 
+def pull_national_id(parts: List[str]):
+    """Lift a 7 or 8 digit identity number out of a gazette table row."""
+    national_id = None
+    kept: List[str] = []
+    for part in parts:
+        digits = re.sub(r"\D", "", part or "")
+        if national_id is None and re.fullmatch(r"\d{7,8}", digits) and len((part or "").strip()) <= 12:
+            national_id = digits
+            continue
+        kept.append(part)
+    return national_id, kept
+
 def is_ignorable_gazette_line(line: str) -> bool:
     line_upper = line.strip().upper()
     if not line_upper or len(line_upper) < 3:
@@ -207,6 +220,7 @@ def parse_gazette_pdf(file_bytes: bytes) -> Tuple[List[MemberGazetteItem], List[
                 
                 # Split table line by 2 or more spaces, tabs, or pipes
                 parts = [p.strip() for p in re.split(r"\t+|\s{2,}|\|", l_str) if p.strip()]
+                national_id, parts = pull_national_id(parts)
                 
                 # Heuristic pattern 1: Standard tabular columns with at least 3 segments
                 # e.g.: [Surname, Other Names, County, Constituency, Party] or [County, Const, Surname, Other Names, Party]
@@ -271,7 +285,8 @@ def parse_gazette_pdf(file_bytes: bytes) -> Tuple[List[MemberGazetteItem], List[
                                     category=current_cat,
                                     constituency=constituency,
                                     county=county,
-                                    party=party
+                                    party=party,
+                                    national_id=national_id,
                                 ))
                 else:
                     # Pattern 2: Single line with pattern "No. Surname Other Names - Seat (Party)"
@@ -288,6 +303,7 @@ def parse_gazette_pdf(file_bytes: bytes) -> Tuple[List[MemberGazetteItem], List[
                         dedup_key = f"{full_name.lower()}_{current_cat}"
                         if dedup_key not in seen_keys:
                             seen_keys.add(dedup_key)
+                            line_id, _ = pull_national_id(re.findall(r"\b\d{7,8}\b", l_str))
                             items.append(MemberGazetteItem(
                                 surname=surname,
                                 other_names=other,
@@ -295,7 +311,8 @@ def parse_gazette_pdf(file_bytes: bytes) -> Tuple[List[MemberGazetteItem], List[
                                 category=current_cat,
                                 constituency=seat if current_cat == "MP" else None,
                                 county=seat if current_cat == "WOMAN_REP" else None,
-                                party=party or "Independent"
+                                party=party or "Independent",
+                                national_id=line_id,
                             ))
                             
         if reader.pages and pages_with_text == 0:
@@ -335,6 +352,16 @@ def extract_row_data(row: Dict[str, str], default_category: str = None) -> Membe
     constituency = row.get("constituency") or row.get("constituency name") or None
     county = row.get("county") or row.get("county name") or None
     party = row.get("party") or row.get("political party") or "Independent"
+    raw_id = (
+        row.get("national id")
+        or row.get("national_id")
+        or row.get("id number")
+        or row.get("id no")
+        or row.get("id_no")
+        or row.get("identity number")
+        or ""
+    )
+    national_id = normalize_national_id(raw_id) or None
     
     category = row.get("category") or default_category
     if not category:
@@ -364,8 +391,37 @@ def extract_row_data(row: Dict[str, str], default_category: str = None) -> Membe
         category=category,
         constituency=constituency,
         county=county,
-        party=party
+        party=party,
+        national_id=national_id,
     )
+
+def flag_identity_issues(items: List[MemberGazetteItem], warnings: List[str]) -> None:
+    """Mark duplicate and missing National IDs so an officer can correct them before import."""
+    seen = {}
+    missing = 0
+    for item in items:
+        item.national_id = normalize_national_id(item.national_id) or None
+        if not item.national_id:
+            missing += 1
+            item.review_notes = "No National ID. This member cannot confirm identity online until an ID is added."
+            continue
+        previous = seen.get(item.national_id)
+        if previous is not None:
+            note = "Duplicate National ID in this notice."
+            item.review_notes = note
+            previous.review_notes = note
+        else:
+            seen[item.national_id] = item
+            item.review_notes = None
+    if missing:
+        warnings.append(
+            f"{missing} rows have no National ID. Those members cannot confirm identity on the portal until the ID is added. Download the extracted list, correct it, and upload it again."
+        )
+    duplicates = sum(1 for item in items if item.review_notes and item.review_notes.startswith("Duplicate"))
+    if duplicates:
+        warnings.append(
+            f"{duplicates} rows share a National ID. Correct the duplicates before importing this notice."
+        )
 
 def preview_gazette(items: List[MemberGazetteItem], warnings: List[str]) -> GazettePreviewResponse:
     count_mp = sum(1 for x in items if x.category == "MP")
@@ -384,6 +440,8 @@ def preview_gazette(items: List[MemberGazetteItem], warnings: List[str]) -> Gaze
         warnings.append(
             "No elected members were recognised. Scanned picture-only PDFs cannot be read; upload the Excel version of the notice."
         )
+    else:
+        flag_identity_issues(items, warnings)
         
     return GazettePreviewResponse(
         total_parsed=len(items),

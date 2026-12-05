@@ -1,11 +1,14 @@
 <script setup>
-import { ref, onMounted } from 'vue'
+import { ref, computed, onMounted } from 'vue'
 import api from '@/services/api'
+import { useAuthStore } from '@/stores/auth'
 import {
   UserCheck, Search, CheckCircle2, AlertCircle, FileText, ExternalLink,
   ShieldCheck, RefreshCw, X, RotateCcw, Edit, Eye, Save, ArrowRight
 } from 'lucide-vue-next'
 
+const auth = useAuthStore()
+const canAssist = computed(() => auth.role !== 'READ_ONLY' && !['CLERK_OFFICE', 'AUDITOR'].includes(auth.unit))
 const members = ref([])
 const searchQuery = ref('')
 const selectedStage = ref('ALL')
@@ -15,6 +18,8 @@ const isLoading = ref(true)
 const activeMember = ref(null)
 const viewingMember = ref(null)
 const editingMember = ref(null)
+const assistedMember = ref(null)
+const assistedForm = ref(null)
 const isSubmitting = ref(false)
 const modalError = ref('')
 const modalSuccess = ref('')
@@ -96,6 +101,48 @@ const openEditModal = (m) => {
   }
   editError.value = ''
   editSuccess.value = ''
+}
+
+const openAssisted = (member) => {
+  assistedMember.value = member
+  assistedForm.value = {
+    national_id: member.stage === 'GAZETTED' ? '' : (member.national_id || ''),
+    gender: member.gender || 'MALE',
+    date_of_birth: member.date_of_birth || '',
+    phone: member.phone || '',
+    email: member.email || '',
+    kra_pin: member.kra_pin || '',
+    postal_address: member.postal_address || '',
+    pa_name: member.pa_name || member.next_of_kin_name || '',
+    pa_phone: member.pa_phone || member.next_of_kin_phone || '',
+    pa_email: member.pa_email || member.next_of_kin_email || '',
+    verification_method: 'PHYSICAL_NATIONAL_ID',
+    notes: 'Identity confirmed from the physical national identity card at the registration desk.'
+  }
+  editError.value = ''
+  editSuccess.value = ''
+}
+
+const saveAssisted = async () => {
+  if (!assistedMember.value || !assistedForm.value) return
+  isSubmitting.value = true
+  editError.value = ''
+  editSuccess.value = ''
+  try {
+    const res = await api.post('/desk/assisted-onboard', {
+      member_id: assistedMember.value.id,
+      ...assistedForm.value
+    })
+    editSuccess.value = `${res.data.message} Reference ${res.data.reference_number}.`
+    setTimeout(() => {
+      assistedMember.value = null
+      fetchDeskQueue()
+    }, 900)
+  } catch (err) {
+    editError.value = err.response?.data?.detail || 'Assisted onboarding could not be saved.'
+  } finally {
+    isSubmitting.value = false
+  }
 }
 
 const saveMemberEdits = async () => {
@@ -283,6 +330,14 @@ const triggerReopen = async () => {
               </td>
               <td class="stack-actions py-3 px-4 text-right">
                 <div class="flex items-center justify-end space-x-2">
+                  <button
+                    v-if="canAssist && (m.stage === 'GAZETTED' || m.reopened_for_correction)"
+                    @click="openAssisted(m)"
+                    class="px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-black text-white font-bold text-[11px] shadow-sm"
+                    title="Capture particulars for a member who did not submit online"
+                  >
+                    Onboard
+                  </button>
                   <button 
                     @click="openViewModal(m)"
                     class="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 font-bold text-[11px] shadow-sm flex items-center space-x-1"
@@ -616,6 +671,68 @@ const triggerReopen = async () => {
           </div>
 
         </div>
+      </div>
+    </div>
+
+    <div v-if="assistedMember" class="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+      <div class="bg-white rounded-2xl shadow-2xl max-w-2xl w-full p-6 border border-slate-200 max-h-[90vh] overflow-y-auto text-xs">
+        <div class="flex items-center justify-between pb-3 border-b border-slate-100 mb-4">
+          <div>
+            <div class="text-[10px] font-bold text-parliament-gold uppercase">Registration Desk · Assisted onboarding</div>
+            <h3 class="text-base font-extrabold text-slate-900">Hon. {{ assistedMember.full_name }}</h3>
+          </div>
+          <button @click="assistedMember = null" class="text-slate-400 hover:text-slate-600"><X class="w-5 h-5" /></button>
+        </div>
+        <p class="mb-4 text-slate-600">The member is present, or an authorised officer is capturing the particulars. Record who confirmed the identity. This does not replace the gazette as the list of who may be onboarded.</p>
+        <div v-if="editError" class="mb-3 rounded-lg border border-red-200 bg-red-50 p-2 text-red-700">{{ editError }}</div>
+        <div v-if="editSuccess" class="mb-3 rounded-lg border border-emerald-200 bg-emerald-50 p-2 text-emerald-800">{{ editSuccess }}</div>
+        <form class="grid grid-cols-1 gap-3 sm:grid-cols-2" @submit.prevent="saveAssisted">
+          <label class="block font-semibold text-slate-700">National ID *
+            <input v-model="assistedForm.national_id" required class="mt-1 w-full rounded-xl border px-3 py-2 font-mono" />
+          </label>
+          <label class="block font-semibold text-slate-700">Verification method *
+            <select v-model="assistedForm.verification_method" class="mt-1 w-full rounded-xl border px-3 py-2">
+              <option value="PHYSICAL_NATIONAL_ID">Physical national identity card</option>
+              <option value="GAZETTE_RECORD">Gazetted identity record</option>
+            </select>
+          </label>
+          <label class="block font-semibold text-slate-700">Gender *
+            <select v-model="assistedForm.gender" class="mt-1 w-full rounded-xl border px-3 py-2">
+              <option value="MALE">Male</option>
+              <option value="FEMALE">Female</option>
+            </select>
+          </label>
+          <label class="block font-semibold text-slate-700">Date of birth *
+            <input v-model="assistedForm.date_of_birth" type="date" required class="mt-1 w-full rounded-xl border px-3 py-2" />
+          </label>
+          <label class="block font-semibold text-slate-700">Phone *
+            <input v-model="assistedForm.phone" required class="mt-1 w-full rounded-xl border px-3 py-2" />
+          </label>
+          <label class="block font-semibold text-slate-700">Personal email *
+            <input v-model="assistedForm.email" type="email" required class="mt-1 w-full rounded-xl border px-3 py-2" />
+          </label>
+          <label class="block font-semibold text-slate-700">KRA PIN *
+            <input v-model="assistedForm.kra_pin" required class="mt-1 w-full rounded-xl border px-3 py-2" />
+          </label>
+          <label class="block font-semibold text-slate-700">Postal address *
+            <input v-model="assistedForm.postal_address" required class="mt-1 w-full rounded-xl border px-3 py-2" />
+          </label>
+          <label class="block font-semibold text-slate-700">Personal assistant
+            <input v-model="assistedForm.pa_name" class="mt-1 w-full rounded-xl border px-3 py-2" />
+          </label>
+          <label class="block font-semibold text-slate-700">Assistant phone
+            <input v-model="assistedForm.pa_phone" class="mt-1 w-full rounded-xl border px-3 py-2" />
+          </label>
+          <label class="block font-semibold text-slate-700 sm:col-span-2">Note
+            <textarea v-model="assistedForm.notes" rows="2" class="mt-1 w-full rounded-xl border px-3 py-2"></textarea>
+          </label>
+          <div class="sm:col-span-2 flex justify-end gap-2">
+            <button type="button" @click="assistedMember = null" class="rounded-lg border px-3 py-2">Cancel</button>
+            <button type="submit" :disabled="isSubmitting" class="rounded-lg bg-parliament-green px-4 py-2 font-bold text-white disabled:opacity-50">
+              {{ isSubmitting ? 'Saving...' : 'Save assisted onboarding' }}
+            </button>
+          </div>
+        </form>
       </div>
     </div>
 

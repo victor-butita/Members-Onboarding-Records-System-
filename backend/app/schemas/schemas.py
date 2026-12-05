@@ -53,6 +53,8 @@ class MemberGazetteItem(BaseModel):
     constituency: Optional[str] = None
     county: Optional[str] = None
     party: str
+    national_id: Optional[str] = None
+    review_notes: Optional[str] = None
     gazette_notice_no: Optional[str] = None
 
 class GazettePreviewResponse(BaseModel):
@@ -82,9 +84,30 @@ class MemberPortalLookupItem(BaseModel):
     constituency: Optional[str] = None
     county: Optional[str] = None
     party: str
-    stage: str
+    already_submitted: bool = False
+    correction_open: bool = False
     is_submission_locked: bool
     reopened_for_correction: bool
+
+class IdentityVerifyRequest(BaseModel):
+    member_id: int
+    national_id: str
+
+class AssistedOnboardRequest(BaseModel):
+    member_id: int
+    national_id: str
+    gender: str
+    date_of_birth: str
+    phone: str
+    email: str
+    kra_pin: str
+    postal_address: str
+    qualifications: Optional[str] = None
+    pa_name: Optional[str] = None
+    pa_phone: Optional[str] = None
+    pa_email: Optional[str] = None
+    verification_method: str = "PHYSICAL_NATIONAL_ID"
+    notes: Optional[str] = None
 
 class MemberPortalSubmitRequest(BaseModel):
     member_id: int

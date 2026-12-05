@@ -11,7 +11,7 @@ const questions = {
     {
       id: 'find',
       ask: 'How do I find my name?',
-      answer: 'On the member portal, search the surname exactly as it is printed in the IEBC gazette notice. County, constituency and party stay as published.',
+      answer: 'Search your surname exactly as it is printed in the IEBC gazette notice. Before the form opens, enter the National ID number on your identity card. It must match the number on your gazetted record. A name on its own is not enough.',
       next: ['email', 'bring']
     },
     {

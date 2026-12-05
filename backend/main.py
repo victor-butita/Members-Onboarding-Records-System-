@@ -3,11 +3,12 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from app.core.config import settings
-from app.core.database import engine, Base
+from app.core.database import engine, Base, ensure_identity_columns
 from app.api.router import api_router
 
-# Initialize database tables
+# Initialize database tables, then add identity columns on an existing register.
 Base.metadata.create_all(bind=engine)
+ensure_identity_columns()
 
 app = FastAPI(
     title=settings.APP_NAME,

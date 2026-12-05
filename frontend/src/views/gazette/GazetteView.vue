@@ -102,6 +102,25 @@ const downloadTemplate = () => {
   window.location.href = '/api/v1/gazette/template'
 }
 
+const downloadExtracted = () => {
+  const rows = parsedRecords()
+  const header = ['Surname', 'Other Names', 'Constituency', 'County', 'Party', 'Category', 'National ID', 'Review']
+  const lines = [header.join(',')]
+  rows.forEach((row) => {
+    const cells = [
+      row.surname, row.other_names, row.constituency, row.county, row.party, row.category, row.national_id, row.review_notes
+    ].map((value) => `"${String(value || '').replace(/"/g, '""')}"`)
+    lines.push(cells.join(','))
+  })
+  const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = 'mors-gazette-extracted.csv'
+  link.click()
+  URL.revokeObjectURL(url)
+}
+
 const withdrawGazette = async () => {
   error.value = ''
   commitSuccess.value = ''
@@ -140,7 +159,7 @@ const withdrawGazette = async () => {
     <div class="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm space-y-4">
       <h3 class="text-sm font-bold text-slate-900">Upload Gazette Notice Document</h3>
       <p class="text-xs text-slate-600">
-        Upload the official IEBC Gazette Notice in <strong>PDF</strong>, <strong>Excel (.xlsx)</strong>, or <strong>CSV</strong> format. The reader keeps the member table and skips the legal preamble. A scanned picture-only PDF cannot be read; use the text PDF from the Government Printer, or the Excel list.
+        Upload the official IEBC Gazette Notice in <strong>PDF</strong>, <strong>Excel (.xlsx)</strong>, or <strong>CSV</strong> format. The reader keeps the member table, including a National ID column when the notice has one, and skips the legal preamble. Review every row before import. A scanned picture-only PDF cannot be read; download the extracted list, correct it in Excel, and upload that file.
       </p>
 
       <div class="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2">
@@ -238,15 +257,21 @@ const withdrawGazette = async () => {
 
       <!-- Sample Extracted Records Grid -->
       <div>
-        <h4 class="text-xs font-bold text-slate-800 uppercase tracking-wider mb-2">
-          Extracted members ({{ previewData.total_parsed }}). Correct a category before import. Preamble and other notice text is ignored.
-        </h4>
+        <div class="mb-2 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+          <h4 class="text-xs font-bold text-slate-800 uppercase tracking-wider">
+            Extracted members ({{ previewData.total_parsed }}). Correct a name, category or National ID before import.
+          </h4>
+          <button type="button" @click="downloadExtracted" class="rounded-lg border border-slate-300 px-3 py-1.5 text-[11px] font-bold text-slate-700">
+            Download extracted list
+          </button>
+        </div>
         <div class="border border-slate-200 rounded-xl overflow-auto max-h-96">
           <table class="stack-table w-full text-left text-xs divide-y divide-slate-100">
             <thead class="bg-slate-50 text-slate-600 font-bold sticky top-0">
               <tr>
                 <th class="py-2.5 px-3">Surname</th>
                 <th class="py-2.5 px-3">Other Names</th>
+                <th class="py-2.5 px-3">National ID</th>
                 <th class="py-2.5 px-3">Category</th>
                 <th class="py-2.5 px-3">County</th>
                 <th class="py-2.5 px-3">Constituency</th>
@@ -254,9 +279,17 @@ const withdrawGazette = async () => {
               </tr>
             </thead>
             <tbody class="divide-y divide-slate-100 text-slate-700">
-              <tr v-for="(rec, idx) in (previewData.records || previewData.sample_records)" :key="idx" class="hover:bg-slate-50">
-                <td class="stack-title py-2 px-3 font-bold text-slate-900">{{ rec.surname }}</td>
-                <td class="py-2 px-3" data-label="Other names">{{ rec.other_names }}</td>
+              <tr v-for="(rec, idx) in (previewData.records || previewData.sample_records)" :key="idx" class="hover:bg-slate-50" :class="rec.review_notes ? 'bg-amber-50/70' : ''">
+                <td class="stack-title py-2 px-3 font-bold text-slate-900">
+                  <input v-model="rec.surname" class="w-full rounded-lg border bg-white px-2 py-1 text-[11px] font-bold" />
+                </td>
+                <td class="py-2 px-3" data-label="Other names">
+                  <input v-model="rec.other_names" class="w-full rounded-lg border bg-white px-2 py-1 text-[11px]" />
+                </td>
+                <td class="py-2 px-3" data-label="National ID">
+                  <input v-model="rec.national_id" class="w-full rounded-lg border bg-white px-2 py-1 font-mono text-[11px]" placeholder="Required for online onboarding" />
+                  <div v-if="rec.review_notes" class="mt-1 text-[10px] font-semibold text-amber-800">{{ rec.review_notes }}</div>
+                </td>
                 <td class="py-2 px-3" data-label="Category">
                   <select v-model="rec.category" @change="recountPreview" class="max-w-full rounded-lg border bg-white px-2 py-1 text-[11px] font-bold">
                     <option value="MP">MP</option>

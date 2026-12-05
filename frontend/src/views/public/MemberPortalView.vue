@@ -11,6 +11,11 @@ const searchQuery = ref('')
 const searchResults = ref([])
 const isSearching = ref(false)
 const selectedMember = ref(null)
+const identityTarget = ref(null)
+const idEntry = ref('')
+const isVerifying = ref(false)
+const verificationToken = ref('')
+let searchTimer = null
 
 const portalStatus = ref({
   is_open: true,
@@ -59,52 +64,77 @@ onMounted(async () => {
   }
 })
 
-const searchGazette = async () => {
-  if (!searchQuery.value || searchQuery.value.trim().length < 2) {
+const searchGazette = () => {
+  clearTimeout(searchTimer)
+  identityTarget.value = null
+  if (!searchQuery.value || searchQuery.value.trim().length < 3) {
     searchResults.value = []
     return
   }
+  searchTimer = setTimeout(runSearch, 350)
+}
+
+const runSearch = async () => {
   isSearching.value = true
   errorMessage.value = ''
   try {
     const res = await api.get(`/portal/search?q=${encodeURIComponent(searchQuery.value.trim())}`)
     searchResults.value = res.data
   } catch (err) {
-    errorMessage.value = 'Failed to search gazette records.'
+    errorMessage.value = err.response?.data?.detail || 'Failed to search gazette records.'
+    searchResults.value = []
   } finally {
     isSearching.value = false
   }
 }
 
-const selectMember = async (item) => {
-  if (item.is_submission_locked && !item.reopened_for_correction) {
-    errorMessage.value = `This record is already submitted under reference ${item.submission_reference || 'MORS'}. Please contact the Registration Desk if you need to make changes.`
+const chooseMember = (item) => {
+  if (item.already_submitted || (item.is_submission_locked && !item.correction_open && !item.reopened_for_correction)) {
+    errorMessage.value = 'This record has already been submitted. Contact the Registration Desk if you need a correction.'
+    identityTarget.value = null
     return
   }
+  identityTarget.value = item
+  idEntry.value = ''
+  errorMessage.value = ''
+}
+
+const confirmIdentity = async () => {
+  if (!identityTarget.value || !idEntry.value.trim()) return
+  isVerifying.value = true
+  errorMessage.value = ''
   try {
-    const res = await api.get(`/portal/member/${item.id}`)
+    const verified = await api.post('/portal/verify', {
+      member_id: identityTarget.value.id,
+      national_id: idEntry.value.trim()
+    })
+    verificationToken.value = verified.data.verification_token
+    const res = await api.get(`/portal/member/${identityTarget.value.id}`, {
+      params: { verification_token: verificationToken.value }
+    })
     selectedMember.value = res.data
-    // Pre-populate if available
     formData.value.gender = res.data.gender || 'MALE'
     formData.value.date_of_birth = res.data.date_of_birth || ''
-    formData.value.national_id = res.data.national_id || ''
+    formData.value.national_id = idEntry.value.trim()
     formData.value.phone = res.data.phone || ''
     formData.value.email = res.data.email || ''
     formData.value.kra_pin = res.data.kra_pin || ''
     formData.value.postal_address = res.data.postal_address || ''
     formData.value.qualifications = res.data.qualifications || ''
-    formData.value.pa_name = res.data.pa_name || res.data.next_of_kin_name || ''
-    formData.value.pa_phone = res.data.pa_phone || res.data.next_of_kin_phone || ''
-    formData.value.pa_email = res.data.pa_email || res.data.next_of_kin_email || ''
+    formData.value.pa_name = res.data.pa_name || ''
+    formData.value.pa_phone = res.data.pa_phone || ''
+    formData.value.pa_email = res.data.pa_email || ''
     formData.value.next_of_kin_name = formData.value.pa_name
     formData.value.next_of_kin_relation = 'Personal Assistant'
     formData.value.next_of_kin_phone = formData.value.pa_phone
     formData.value.next_of_kin_email = formData.value.pa_email
-
     currentStep.value = 2
     window.scrollTo({ top: 0, behavior: 'smooth' })
   } catch (err) {
-    errorMessage.value = 'Could not load member details.'
+    verificationToken.value = ''
+    errorMessage.value = err.response?.data?.detail || 'The National ID could not be confirmed.'
+  } finally {
+    isVerifying.value = false
   }
 }
 
@@ -153,6 +183,7 @@ const submitOnboarding = async () => {
   if (paEmail) data.append('next_of_kin_email', paEmail)
   
   if (formData.value.spam_honeypot) data.append('spam_honeypot', formData.value.spam_honeypot)
+  data.append('verification_token', verificationToken.value)
 
   if (idDocFile.value) data.append('id_document', idDocFile.value)
   if (iebcCertFile.value) data.append('iebc_cert', iebcCertFile.value)
@@ -179,6 +210,9 @@ const printReferenceSlip = () => {
 const restartForm = () => {
   currentStep.value = 1
   selectedMember.value = null
+  identityTarget.value = null
+  idEntry.value = ''
+  verificationToken.value = ''
   searchQuery.value = ''
   searchResults.value = []
   submissionResult.value = null
@@ -270,7 +304,7 @@ const restartForm = () => {
           <div class="text-[11px] font-semibold uppercase tracking-[0.18em] text-parliament-gold-dark">14th Parliament</div>
           <h2 class="mt-1 font-serif text-2xl text-slate-900 sm:text-3xl">Find your gazette name</h2>
           <p class="mx-auto mt-2 max-w-md text-sm leading-relaxed text-slate-600">
-            Search the name exactly as it appears in the IEBC gazette notice. Scans can wait. Physical documents are checked at the registration desk.
+            Search the name exactly as it appears in the IEBC gazette notice. You will then confirm your National ID before any personal details are collected.
           </p>
         </div>
 
@@ -281,13 +315,13 @@ const restartForm = () => {
               type="text" 
               v-model="searchQuery"
               @input="searchGazette"
-              placeholder="Search by surname or full name (e.g. Kariuki, Otieno, Wanjiku)..."
+              placeholder="Search by surname or full name (at least 3 letters)"
               class="w-full pl-10 pr-4 py-3 text-sm border-2 border-slate-200 rounded-xl focus:border-parliament-green focus:ring-2 focus:ring-emerald-100 outline-none text-slate-900"
             />
             <Search class="w-5 h-5 text-slate-400 absolute left-3" />
             <button 
               v-if="searchQuery" 
-              @click="searchQuery = ''; searchResults = []"
+              @click="searchQuery = ''; searchResults = []; identityTarget = null"
               class="text-xs text-slate-400 hover:text-slate-600 absolute right-3 font-semibold"
             >Clear</button>
           </div>
@@ -297,7 +331,7 @@ const restartForm = () => {
             <div 
               v-for="item in searchResults" 
               :key="item.id"
-              @click="selectMember(item)"
+              @click="chooseMember(item)"
               class="flex cursor-pointer items-center justify-between gap-3 p-4 transition-colors hover:bg-emerald-50/60"
             >
               <div class="min-w-0">
@@ -324,6 +358,31 @@ const restartForm = () => {
             </div>
           </div>
 
+          <form v-if="identityTarget" class="mt-4 rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-left" @submit.prevent="confirmIdentity">
+            <div class="text-sm font-bold text-slate-900">Confirm you are Hon. {{ identityTarget.full_name }}</div>
+            <p class="mt-1 text-xs leading-relaxed text-slate-600">
+              Enter the National ID number on your identity card. It is checked against the gazette record before the onboarding form opens. The number is not shown in the search results.
+            </p>
+            <div class="mt-3 flex flex-col gap-2 sm:flex-row">
+              <input
+                v-model="idEntry"
+                type="text"
+                inputmode="numeric"
+                autocomplete="off"
+                required
+                placeholder="National ID number"
+                class="w-full rounded-xl border border-slate-200 px-3 py-2 text-sm outline-none focus:ring-2 focus:ring-parliament-green"
+              />
+              <button
+                type="submit"
+                :disabled="isVerifying"
+                class="rounded-xl bg-parliament-green px-4 py-2 text-xs font-bold text-white disabled:opacity-50"
+              >
+                {{ isVerifying ? 'Checking...' : 'Confirm identity' }}
+              </button>
+            </div>
+          </form>
+
           <div v-else-if="searchQuery && !isSearching && searchResults.length === 0" class="mt-4 p-4 rounded-xl bg-slate-50 border text-center text-xs text-slate-500">
             No matching gazetted member found. Please verify spelling against the gazette notice or contact the Clerk's Office.
           </div>
@@ -335,8 +394,8 @@ const restartForm = () => {
             <p class="mt-1 text-slate-500">County, constituency and party stay as published.</p>
           </div>
           <div class="rounded-2xl border border-slate-200 bg-slate-50 p-3">
-            <div class="font-semibold text-slate-900">2. Your particulars</div>
-            <p class="mt-1 text-slate-500">Personal email and personal assistant. No official email yet.</p>
+            <div class="font-semibold text-slate-900">2. National ID</div>
+            <p class="mt-1 text-slate-500">The number must match the gazette record for that name.</p>
           </div>
           <div class="rounded-2xl border border-amber-200 bg-amber-50 p-3">
             <div class="font-semibold text-amber-950">3. Notice</div>
@@ -401,7 +460,8 @@ const restartForm = () => {
 
               <div>
                 <label class="block font-semibold text-slate-700 mb-1">National ID / Valid Passport Number *</label>
-                <input type="text" v-model="formData.national_id" required placeholder="e.g. 12345678" class="w-full px-3 py-2 border rounded-xl outline-none focus:ring-2 focus:ring-parliament-green" />
+                <input type="text" v-model="formData.national_id" readonly required class="w-full px-3 py-2 border rounded-xl bg-slate-50 font-mono outline-none" />
+                <p class="mt-1 text-[10px] text-slate-500">Confirmed against the gazetted record.</p>
               </div>
 
               <div>

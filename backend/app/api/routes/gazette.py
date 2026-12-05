@@ -6,6 +6,7 @@ from app.core.database import get_db
 from app.models.models import Member, User, ClearanceLog
 from app.schemas.schemas import GazettePreviewResponse, GazetteCommitRequest, MemberGazetteItem
 from app.services.gazette_service import parse_gazette_spreadsheet, parse_gazette_pdf, preview_gazette
+from app.core.identity import normalize_national_id
 from app.api.deps import require_units, require_writer, get_current_user, log_audit
 
 router = APIRouter(prefix="/gazette", tags=["Gazette Processing"])
@@ -44,6 +45,32 @@ def _same_person(left: str, right: str) -> bool:
     a, b = _norm(left), _norm(right)
     return bool(a) and a == b
 
+def _prepare_notice_items(items: list) -> list:
+    prepared = []
+    seen_ids = set()
+    for item in items:
+        national_id = normalize_national_id(getattr(item, "national_id", None)) or None
+        item.national_id = national_id
+        if national_id:
+            if national_id in seen_ids:
+                raise HTTPException(
+                    status_code=400,
+                    detail="This notice repeats a National ID. Correct the preview, then import it again.",
+                )
+            seen_ids.add(national_id)
+        prepared.append(item)
+    return prepared
+
+def _identity_clash(db: Session, national_id: str, allowed_member_id: int = None):
+    if not national_id:
+        return None
+    query = db.query(Member).filter(
+        (Member.gazetted_national_id == national_id) | (Member.national_id == national_id)
+    )
+    if allowed_member_id:
+        query = query.filter(Member.id != allowed_member_id)
+    return query.first()
+
 def apply_gazette_notice(
     db: Session,
     items: list,
@@ -63,6 +90,7 @@ def apply_gazette_notice(
             status_code=400,
             detail="No elected members were found in this notice. Nothing was written to the register."
         )
+    items = _prepare_notice_items(items)
 
     active_members = db.query(Member).filter(Member.status == "ACTIVE").all()
     if (
@@ -88,7 +116,7 @@ def apply_gazette_notice(
     touched_ids = set()
 
     for item in items:
-        full_name = (item.full_name or f"{item.surname} {item.other_names}").strip()
+        full_name = f"{(item.surname or '').strip()} {(item.other_names or '').strip()}".strip() or (item.full_name or "").strip()
         key = _seat_key(item.category, item.constituency, item.county, full_name)
         existing = by_seat.get(key)
 
@@ -101,6 +129,11 @@ def apply_gazette_notice(
             continue
 
         if existing and _same_person(existing.full_name, full_name):
+            if item.national_id and _identity_clash(db, item.national_id, existing.id):
+                raise HTTPException(
+                    status_code=400,
+                    detail="A National ID in this notice is already recorded for a different member. Correct the preview before importing.",
+                )
             existing.surname = item.surname
             existing.other_names = item.other_names
             existing.full_name = full_name
@@ -110,6 +143,8 @@ def apply_gazette_notice(
             existing.party = item.party
             existing.gazette_notice_no = gazette_notice_no
             existing.status = "ACTIVE"
+            if item.national_id:
+                existing.gazetted_national_id = item.national_id
             touched_ids.add(existing.id)
             updated += 1
             continue
@@ -122,6 +157,11 @@ def apply_gazette_notice(
             touched_ids.add(existing.id)
             replaced += 1
 
+        if item.national_id and _identity_clash(db, item.national_id):
+            raise HTTPException(
+                status_code=400,
+                detail="A National ID in this notice is already recorded for a different member. Correct the preview before importing.",
+            )
         member = Member(
             surname=item.surname,
             other_names=item.other_names,
@@ -131,6 +171,7 @@ def apply_gazette_notice(
             county=item.county,
             party=item.party,
             gazette_notice_no=gazette_notice_no,
+            gazetted_national_id=item.national_id,
             stage="GAZETTED",
             status="ACTIVE",
         )
@@ -226,10 +267,10 @@ def withdraw_gazette(
 @router.get("/template")
 def download_template():
     csv_content = (
-        "Surname,Other Names,Constituency,County,Party,Category\n"
-        "Ochola,John Otieno,Embakasi East,Nairobi,Orange Democratic Movement,MP\n"
-        "Kamau,Faith Wanjiku,,Nakuru,United Democratic Alliance,WOMAN_REP\n"
-        "Mutiso,David Kioko,,,Jubilee Party,NOMINATED\n"
+        "Surname,Other Names,Constituency,County,Party,Category,National ID\n"
+        "Ochola,John Otieno,Embakasi East,Nairobi,Orange Democratic Movement,MP,32345678\n"
+        "Kamau,Faith Wanjiku,,Nakuru,United Democratic Alliance,WOMAN_REP,28765432\n"
+        "Mutiso,David Kioko,,,Jubilee Party,NOMINATED,30111222\n"
     )
     return Response(
         content=csv_content,

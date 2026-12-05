@@ -4,7 +4,11 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy.orm import Session
 from app.core.database import get_db
 from app.models.models import Member, User, ClearanceLog, utcnow
-from app.schemas.schemas import DeskCheckinRequest, VerifyOriginalsRequest, MemberResponse, ReopenSubmissionRequest
+from app.schemas.schemas import (
+    AssistedOnboardRequest, DeskCheckinRequest, VerifyOriginalsRequest, MemberResponse, ReopenSubmissionRequest
+)
+from app.core.identity import ids_match, normalize_national_id
+from app.services.email_service import queue_onboarding_confirmation_email
 from app.api.deps import require_units, require_writer, log_audit
 
 router = APIRouter(prefix="/desk", tags=["Registration Desk (Clerks L&P)"])
@@ -132,6 +136,105 @@ def reopen_submission_for_correction(
     db.commit()
     log_audit(db, current_user, "EDIT", "MEMBER", str(member.id), f"Online submission reopened for {member.full_name}. Reason: {data.reason}", request)
     return {"message": f"Online submission reopened for Hon. {member.full_name}."}
+
+@router.post("/assisted-onboard")
+def assisted_onboard(
+    data: AssistedOnboardRequest,
+    request: Request,
+    current_user: User = Depends(require_units(["CLERK_LP"])),
+    writer: User = Depends(require_writer),
+    db: Session = Depends(get_db),
+):
+    """Capture onboarding for a gazetted member who did not submit online."""
+    method = (data.verification_method or "").strip().upper()
+    if method not in {"PHYSICAL_NATIONAL_ID", "GAZETTE_RECORD"}:
+        raise HTTPException(status_code=400, detail="Choose the physical identity card or the gazetted record as the verification method.")
+
+    member = db.query(Member).filter(Member.id == data.member_id, Member.status == "ACTIVE").first()
+    if not member:
+        raise HTTPException(status_code=404, detail="Member record not found.")
+    if member.is_submission_locked and not member.reopened_for_correction:
+        raise HTTPException(status_code=400, detail="This member already has a submission. Reopen it before capturing a correction.")
+
+    confirmed_id = normalize_national_id(data.national_id)
+    if not confirmed_id:
+        raise HTTPException(status_code=400, detail="Enter the National ID number exactly as it appears on the identity card.")
+    if member.gazetted_national_id and not ids_match(member.gazetted_national_id, confirmed_id):
+        log_audit(
+            db, current_user, "VERIFY_FAIL", "MEMBER", str(member.id),
+            f"Assisted identity check failed for {member.full_name}. The entered number was not stored.",
+            request,
+        )
+        raise HTTPException(status_code=400, detail="The National ID does not match the gazetted record for this member.")
+
+    clash = db.query(Member).filter(
+        ((Member.national_id == confirmed_id) | (Member.gazetted_national_id == confirmed_id)),
+        Member.id != member.id,
+    ).first()
+    if clash:
+        raise HTTPException(status_code=400, detail="This National ID is already recorded for another member.")
+
+    bound_from_document = not member.gazetted_national_id
+    member.gazetted_national_id = member.gazetted_national_id or confirmed_id
+    member.national_id = confirmed_id
+    member.gender = data.gender.strip()
+    member.date_of_birth = data.date_of_birth.strip()
+    member.phone = data.phone.strip()
+    member.email = data.email.strip()
+    member.kra_pin = data.kra_pin.strip().upper()
+    member.postal_address = data.postal_address.strip()
+    member.qualifications = data.qualifications.strip() if data.qualifications else None
+    pa_name = (data.pa_name or "").strip()
+    pa_phone = (data.pa_phone or "").strip()
+    pa_email = (data.pa_email or "").strip() or None
+    member.pa_name = pa_name or None
+    member.pa_phone = pa_phone or None
+    member.pa_email = pa_email
+    member.next_of_kin_name = pa_name or None
+    member.next_of_kin_relation = "Personal Assistant"
+    member.next_of_kin_phone = pa_phone or None
+    member.next_of_kin_email = pa_email
+
+    if not member.submission_reference:
+        member.submission_reference = f"MORS-14P-{str(member.id).zfill(4)}"
+    member.submitted_at = utcnow()
+    member.is_submission_locked = True
+    member.reopened_for_correction = False
+    if member.stage == "GAZETTED":
+        member.stage = "SUBMITTED_ONLINE"
+    member.identity_verified_at = utcnow()
+    member.identity_verified_by = current_user.full_name
+    member.identity_verification_method = method
+    member.onboarding_channel = "ASSISTED"
+    member.assisted_by_name = current_user.full_name
+    if data.notes:
+        member.notes = f"{member.notes or ''}\n[Assisted onboarding]: {data.notes}".strip()
+
+    log_entry = ClearanceLog(
+        member_id=member.id,
+        step="Assisted onboarding",
+        unit=current_user.unit,
+        completed_by_id=current_user.id,
+        completed_by_name=current_user.full_name,
+        remarks=f"Verification method: {method}",
+        timestamp=utcnow(),
+    )
+    db.add(log_entry)
+    db.commit()
+    db.refresh(member)
+    queue_onboarding_confirmation_email(db, member)
+    how = "Identity was taken from the document presented at the desk." if bound_from_document else "Identity matched the gazetted record."
+    log_audit(
+        db, current_user, "ASSISTED_ONBOARD", "MEMBER", str(member.id),
+        f"{current_user.full_name} onboarded {member.full_name} at the desk under {member.submission_reference}. Method {method}. {how}",
+        request,
+    )
+    return {
+        "message": f"Hon. {member.full_name} was onboarded at the desk.",
+        "reference_number": member.submission_reference,
+        "stage": member.stage,
+        "onboarding_channel": member.onboarding_channel,
+    }
 
 def check_and_update_fully_cleared(member: Member):
     if (

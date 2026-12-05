@@ -1,14 +1,28 @@
 import os
+import re
+import time
 import uuid
 import shutil
 from datetime import datetime, timezone
 from typing import List, Optional
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Request
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Request, Response
 from sqlalchemy.orm import Session
 from app.core.database import get_db
 from app.core.config import settings
-from app.models.models import Member, SystemSetting
-from app.schemas.schemas import MemberPortalLookupItem, MemberResponse
+from app.core.identity import (
+    GENERIC_VERIFY_FAILURE,
+    SEARCH_LIMIT_PER_IP,
+    SEARCH_WINDOW_SECONDS,
+    VERIFY_LIMIT_PER_IP,
+    VERIFY_LIMIT_PER_MEMBER,
+    VERIFY_WINDOW_SECONDS,
+    ids_match,
+    issue_verification_token,
+    normalize_national_id,
+    read_verification_token,
+)
+from app.models.models import IdentityAttempt, Member, SystemSetting
+from app.schemas.schemas import IdentityVerifyRequest, MemberPortalLookupItem
 from app.services.email_service import queue_onboarding_confirmation_email
 from app.api.deps import log_audit
 
@@ -30,12 +44,91 @@ def get_portal_status(db: Session = Depends(get_db)):
         "help_desk_phone": "+254 (0)20 284 8000"
     }
 
+def _client_ip(request: Request) -> str:
+    return request.client.host if request and request.client else "unknown"
+
+def _purge_old_attempts(db: Session):
+    cutoff = int(time.time()) - (2 * 24 * 60 * 60)
+    db.query(IdentityAttempt).filter(IdentityAttempt.epoch < cutoff).delete(synchronize_session=False)
+
+def _attempt_count(db: Session, purpose: str, since: int, ip: str = None, member_id: int = None, success: bool = None) -> int:
+    query = db.query(IdentityAttempt).filter(
+        IdentityAttempt.purpose == purpose,
+        IdentityAttempt.epoch >= since,
+    )
+    if ip is not None:
+        query = query.filter(IdentityAttempt.ip_address == ip)
+    if member_id is not None:
+        query = query.filter(IdentityAttempt.member_id == member_id)
+    if success is not None:
+        query = query.filter(IdentityAttempt.success == success)
+    return query.count()
+
+def _record_attempt(db: Session, purpose: str, ip: str, success: bool, member_id: int = None):
+    db.add(IdentityAttempt(
+        member_id=member_id,
+        ip_address=ip,
+        purpose=purpose,
+        success=success,
+        epoch=int(time.time()),
+    ))
+    db.commit()
+
+def _public_member(member: Member) -> dict:
+    submitted = bool(member.is_submission_locked and not member.reopened_for_correction)
+    return {
+        "id": member.id,
+        "full_name": member.full_name,
+        "surname": member.surname,
+        "other_names": member.other_names,
+        "category": member.category,
+        "constituency": member.constituency,
+        "county": member.county,
+        "party": member.party,
+        "is_submission_locked": submitted,
+        "reopened_for_correction": bool(member.reopened_for_correction),
+        "already_submitted": submitted,
+        "correction_open": bool(member.reopened_for_correction),
+    }
+
+def _verified_member(member: Member) -> dict:
+    """Biodata already held for this member. Returned only after the gazetted ID matches."""
+    profile = _public_member(member)
+    if member.reopened_for_correction or member.national_id:
+        profile.update({
+            "submission_reference": member.submission_reference,
+            "gender": member.gender,
+            "date_of_birth": member.date_of_birth,
+            "national_id": member.national_id,
+            "phone": member.phone,
+            "email": member.email,
+            "kra_pin": member.kra_pin,
+            "postal_address": member.postal_address,
+            "qualifications": member.qualifications,
+            "pa_name": member.pa_name or member.next_of_kin_name,
+            "pa_phone": member.pa_phone or member.next_of_kin_phone,
+            "pa_email": member.pa_email or member.next_of_kin_email,
+            "has_id_upload": bool(member.id_document_path),
+            "has_iebc_cert": bool(member.iebc_cert_path),
+            "has_photo": bool(member.passport_photo_path),
+        })
+    return profile
+
 @router.get("/search", response_model=List[MemberPortalLookupItem])
-def search_gazetted_members(q: str, db: Session = Depends(get_db)):
-    if not q or len(q.strip()) < 2:
+def search_gazetted_members(q: str, request: Request, response: Response, db: Session = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    text = (q or "").strip()
+    if len(text) < 3 or re.fullmatch(r"[\d\s\-]+", text):
         return []
-        
-    query_str = f"%{q.strip()}%"
+
+    ip = _client_ip(request)
+    since = int(time.time()) - SEARCH_WINDOW_SECONDS
+    if _attempt_count(db, "SEARCH", since, ip=ip) >= SEARCH_LIMIT_PER_IP:
+        raise HTTPException(status_code=429, detail="Too many searches. Please wait a minute and try again.")
+    _purge_old_attempts(db)
+    _record_attempt(db, "SEARCH", ip, True)
+
+    query_str = f"%{text}%"
     from sqlalchemy import or_
     members = db.query(Member).filter(
         Member.status == "ACTIVE",
@@ -46,8 +139,8 @@ def search_gazetted_members(q: str, db: Session = Depends(get_db)):
             Member.constituency.ilike(query_str),
             Member.county.ilike(query_str)
         )
-    ).limit(15).all()
-    
+    ).limit(8).all()
+
     return [
         MemberPortalLookupItem(
             id=m.id,
@@ -56,53 +149,72 @@ def search_gazetted_members(q: str, db: Session = Depends(get_db)):
             constituency=m.constituency,
             county=m.county,
             party=m.party,
-            stage=m.stage,
-            is_submission_locked=m.is_submission_locked,
-            reopened_for_correction=m.reopened_for_correction
+            already_submitted=bool(m.is_submission_locked and not m.reopened_for_correction),
+            correction_open=bool(m.reopened_for_correction),
+            is_submission_locked=bool(m.is_submission_locked and not m.reopened_for_correction),
+            reopened_for_correction=bool(m.reopened_for_correction),
         )
         for m in members
     ]
 
+@router.post("/verify")
+def verify_member_identity(data: IdentityVerifyRequest, request: Request, response: Response, db: Session = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    ip = _client_ip(request)
+    now = int(time.time())
+    since = now - VERIFY_WINDOW_SECONDS
+    if _attempt_count(db, "VERIFY", since, ip=ip, success=False) >= VERIFY_LIMIT_PER_IP:
+        raise HTTPException(status_code=429, detail="Too many attempts. Please wait 15 minutes, or report to the Registration Desk.")
+    if _attempt_count(db, "VERIFY", since, member_id=data.member_id, success=False) >= VERIFY_LIMIT_PER_MEMBER:
+        raise HTTPException(status_code=429, detail="Too many attempts for this member. Please wait 15 minutes, or report to the Registration Desk.")
+
+    member = db.query(Member).filter(Member.id == data.member_id, Member.status == "ACTIVE").first()
+    if not member:
+        _record_attempt(db, "VERIFY", ip, False, data.member_id)
+        raise HTTPException(status_code=404, detail="Member record not found in the gazette notice.")
+    if member.is_submission_locked and not member.reopened_for_correction:
+        raise HTTPException(
+            status_code=400,
+            detail="This record has already been submitted. Contact the Registration Desk if a correction is required.",
+        )
+
+    matched = bool(member.gazetted_national_id) and ids_match(member.gazetted_national_id, data.national_id)
+    _record_attempt(db, "VERIFY", ip, matched, member.id)
+    if not matched:
+        log_audit(
+            db, None, "VERIFY_FAIL", "MEMBER", str(member.id),
+            f"Identity check failed for {member.full_name}. The entered number was not stored.",
+            request,
+        )
+        raise HTTPException(status_code=403, detail=GENERIC_VERIFY_FAILURE)
+
+    log_audit(
+        db, None, "VERIFY_OK", "MEMBER", str(member.id),
+        f"Identity check matched the gazetted record for {member.full_name}.",
+        request,
+    )
+    return {
+        "verification_token": issue_verification_token(member.id, member.gazetted_national_id),
+        "expires_in": 20 * 60,
+    }
+
 @router.get("/member/{member_id}")
-def get_member_portal_profile(member_id: int, db: Session = Depends(get_db)):
-    member = db.query(Member).filter(Member.id == member_id).first()
+def get_member_portal_profile(
+    member_id: int,
+    response: Response,
+    verification_token: Optional[str] = None,
+    db: Session = Depends(get_db),
+):
+    response.headers["Cache-Control"] = "no-store"
+    member = db.query(Member).filter(Member.id == member_id, Member.status == "ACTIVE").first()
     if not member:
         raise HTTPException(status_code=404, detail="Member record not found in gazette notice.")
-    
-    # Return prefilled gazette information
-    return {
-        "id": member.id,
-        "full_name": member.full_name,
-        "surname": member.surname,
-        "other_names": member.other_names,
-        "category": member.category,
-        "constituency": member.constituency,
-        "county": member.county,
-        "party": member.party,
-        "stage": member.stage,
-        "is_submission_locked": member.is_submission_locked,
-        "reopened_for_correction": member.reopened_for_correction,
-        "submission_reference": member.submission_reference,
-        # If previously submitted, pre-fill to allow review or correction
-        "gender": member.gender,
-        "date_of_birth": member.date_of_birth,
-        "national_id": member.national_id,
-        "phone": member.phone,
-        "email": member.email,
-        "kra_pin": member.kra_pin,
-        "postal_address": member.postal_address,
-        "qualifications": member.qualifications,
-        "pa_name": member.pa_name or member.next_of_kin_name,
-        "pa_phone": member.pa_phone or member.next_of_kin_phone,
-        "pa_email": member.pa_email or member.next_of_kin_email,
-        "next_of_kin_name": member.next_of_kin_name or member.pa_name,
-        "next_of_kin_relation": member.next_of_kin_relation or "Personal Assistant",
-        "next_of_kin_phone": member.next_of_kin_phone or member.pa_phone,
-        "next_of_kin_email": member.next_of_kin_email or member.pa_email,
-        "has_id_upload": bool(member.id_document_path),
-        "has_iebc_cert": bool(member.iebc_cert_path),
-        "has_photo": bool(member.passport_photo_path)
-    }
+
+    if verification_token and member.gazetted_national_id and read_verification_token(
+        verification_token, member.id, member.gazetted_national_id
+    ):
+        return _verified_member(member)
+    return _public_member(member)
 
 ALLOWED_EXTENSIONS = {".pdf", ".jpg", ".jpeg", ".png"}
 
@@ -146,6 +258,7 @@ async def submit_member_portal(
     next_of_kin_phone: Optional[str] = Form(None),
     next_of_kin_email: Optional[str] = Form(None),
     spam_honeypot: Optional[str] = Form(None),
+    verification_token: Optional[str] = Form(None),
     id_document: Optional[UploadFile] = File(None),
     iebc_cert: Optional[UploadFile] = File(None),
     passport_photo: Optional[UploadFile] = File(None),
@@ -160,10 +273,20 @@ async def submit_member_portal(
     if is_open_setting and is_open_setting.value.lower() != "true":
         raise HTTPException(status_code=403, detail="The Member Onboarding Portal is currently closed.")
 
-    member = db.query(Member).filter(Member.id == member_id).first()
+    member = db.query(Member).filter(Member.id == member_id, Member.status == "ACTIVE").first()
     if not member:
         raise HTTPException(status_code=404, detail="Member record not found.")
-        
+
+    if not member.gazetted_national_id or not read_verification_token(
+        verification_token, member.id, member.gazetted_national_id
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Identity verification is required before onboarding. Confirm the National ID on the gazetted record first.",
+        )
+    if not ids_match(member.gazetted_national_id, national_id):
+        raise HTTPException(status_code=403, detail=GENERIC_VERIFY_FAILURE)
+
     # Safeguard: one submission per member unless reopened for correction
     if member.is_submission_locked and not member.reopened_for_correction:
         raise HTTPException(
@@ -171,9 +294,10 @@ async def submit_member_portal(
             detail=f"This record has already been submitted under reference {member.submission_reference}. Please contact the Registration Desk to request a correction."
         )
         
+    confirmed_id = normalize_national_id(national_id)
     # Safeguard: unique National ID check across members
     existing_id = db.query(Member).filter(
-        Member.national_id == national_id.strip(),
+        ((Member.national_id == confirmed_id) | (Member.gazetted_national_id == confirmed_id)),
         Member.id != member_id
     ).first()
     if existing_id:
@@ -190,7 +314,11 @@ async def submit_member_portal(
     # Update member biodata
     member.gender = gender.strip()
     member.date_of_birth = date_of_birth.strip()
-    member.national_id = national_id.strip()
+    member.national_id = confirmed_id
+    member.identity_verified_at = datetime.now(timezone.utc)
+    member.identity_verified_by = "SELF_SERVICE"
+    member.identity_verification_method = "NATIONAL_ID_MATCH"
+    member.onboarding_channel = "SELF_SERVICE"
     member.phone = phone.strip()
     member.email = email.strip()
     member.kra_pin = kra_pin.strip().upper()
@@ -230,7 +358,7 @@ async def submit_member_portal(
     
     log_audit(
         db, None, "SUBMIT", "MEMBER", str(member.id),
-        f"Member {member.full_name} completed online onboarding with reference {member.submission_reference}",
+        f"Member {member.full_name} completed online onboarding with reference {member.submission_reference} after a gazetted identity match.",
         request
     )
     
